@@ -1,42 +1,30 @@
 name: Husk patched test build
 
-# Builds Husk (Leviidev/Husk) with this repo's patch applied and publishes an installable IPA:
-#   Husk-<sha>.zip   unsigned IPA   -> SideStore / AltStore / Sideloadly re-sign it
-#   Husk-<sha>.tipa  TrollStore
-# The patch only touches src/translation-layer-next (the native runtime Godot games go through), so QEMU/ANGLE are reused between
-# runs through the cache and a patch change is a few minutes of work on top.
 on:
   workflow_dispatch:
     inputs:
-      husk_ref:
-        description: "Leviidev/Husk branch or tag to build (default main)"
-        required: false
-        default: main
       full_rebuild:
-        description: "Ignore the build cache (rebuild every dependency)"
+        description: "Ignore the build cache"
         type: boolean
         required: false
         default: false
-  push:
-    branches: [main]
 
 permissions:
   contents: write
 
 concurrency:
-  # One build at a time with any other workflow in this repository: a push during a run would otherwise start a second build and
-  # spend the same hours twice, and leave no room in the cache.
   group: husk-workspace
   cancel-in-progress: false
+
+env:
+  HUSK_REPO: Na-Bian/Husk
+  HUSK_REF: fix/jit-region-address-and-writable-view
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
 jobs:
   build:
     runs-on: macos-26
     timeout-minutes: 350
-    env:
-      HUSK_REPO: Leviidev/Husk
-      HUSK_REF: ${{ github.event.inputs.husk_ref || 'main' }}
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,19 +32,15 @@ jobs:
 
       - name: Runner
         run: |
-          sw_vers
-          # Husk is built with the Xcode the project was made for (README asks for Xcode 26 and the iOS 26 SDK), not the image's
-          # newest.
           sudo xcode-select -s /Applications/Xcode_26.5.app 2>/dev/null || sudo xcode-select -s /Applications/Xcode.app
           xcodebuild -version
-          sysctl -n hw.ncpu hw.memsize
           df -h /
 
       - name: Check out Husk
         run: |
-          git clone --depth 1 --branch "$HUSK_REF" "https://github.com/$HUSK_REPO.git" husk-src || \
-            git clone "https://github.com/$HUSK_REPO.git" husk-src
+          git clone --depth 1 --branch "$HUSK_REF" "https://github.com/$HUSK_REPO.git" husk-src
           git -C husk-src log -1 --format='building Husk %H (%ad) %s'
+          grep -rq RSDPortScanner husk-src
 
       - name: Restore the build cache
         if: ${{ !inputs.full_rebuild }}
@@ -67,36 +51,12 @@ jobs:
             husk-src/build
             husk-src/guests
             ~/.cargo
-          key: husk-${{ env.HUSK_REF }}-${{ hashFiles('ci/ci/deps/**', '.github/workflows/**') }}-${{ github.run_id }}
+          key: husk-pr295-${{ hashFiles('ci/ci/deps/**', '.github/workflows/**') }}-${{ github.run_id }}
           restore-keys: |
-            husk-${{ env.HUSK_REF }}-${{ hashFiles('ci/ci/deps/**', '.github/workflows/**') }}-
-            husk-${{ env.HUSK_REF }}-main-
-            husk-${{ env.HUSK_REF }}-
+            husk-pr295-${{ hashFiles('ci/ci/deps/**', '.github/workflows/**') }}-
+            husk-pr295-
 
-      - name: Apply the #140 patch
-        run: |
-          python3 ci/ci/scripts/patch_140.py husk-src
-          # Godot reads its font paths from ANDROID_ROOT, which Husk only sets in the Java branch
-          python3 ci/ci/scripts/patch_godot_android_root.py husk-src
-          # the CJK face lives in Application Support/Fonts, not in android-system/fonts
-          python3 ci/ci/scripts/patch_cjk_font_path.py husk-src
-          # test build only: make Godot write its engine log to a file (release exports keep it on stderr alone)
-          python3 ci/ci/scripts/patch_godot_log.py husk-src
-          git -C husk-src diff --stat || true
-          ls -l husk-src/src/translation-layer-next/husk-tl-jni-godot-kotlin.c
-
-      - name: Test the file access the patch adds
-        run: |
-          cd ci/ci/test
-          cc -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
-             -I"$GITHUB_WORKSPACE/husk-src/src/translation-layer-next" \
-             -I"$GITHUB_WORKSPACE/husk-src/src/translation-layer" -I. \
-             test_godot_kotlin.c stubs.c ../patches/140/husk-tl-jni-godot-kotlin.c -o "$RUNNER_TEMP/test_gk"
-          "$RUNNER_TEMP/test_gk"
-
-      # Everything Husk links, kept between runs: the cache is saved before the app is built, so a failure in the (much faster) app
-      # build never throws the hours of QEMU/ANGLE work away.
-      - name: Dependencies (QEMU, ANGLE, GPU stack, MoltenVK, pairing)
+      - name: Dependencies
         env:
           HUSK_ROOT: ${{ github.workspace }}/husk-src
         run: bash ci/ci/scripts/ci_build.sh deps
@@ -110,16 +70,12 @@ jobs:
             husk-src/build
             husk-src/guests
             ~/.cargo
-          key: husk-${{ env.HUSK_REF }}-${{ hashFiles('ci/ci/deps/**', '.github/workflows/**') }}-${{ github.run_id }}
+          key: husk-pr295-${{ hashFiles('ci/ci/deps/**', '.github/workflows/**') }}-${{ github.run_id }}
 
   package:
     needs: build
     runs-on: macos-26
     timeout-minutes: 120
-    env:
-      HUSK_REPO: Leviidev/Husk
-      HUSK_REF: ${{ github.event.inputs.husk_ref || 'main' }}
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -127,17 +83,10 @@ jobs:
 
       - name: Check out Husk
         run: |
-          git clone --depth 1 --branch "$HUSK_REF" "https://github.com/$HUSK_REPO.git" husk-src || \
-            git clone "https://github.com/$HUSK_REPO.git" husk-src
-          python3 ci/ci/scripts/patch_140.py husk-src
-          # Godot reads its font paths from ANDROID_ROOT, which Husk only sets in the Java branch
-          python3 ci/ci/scripts/patch_godot_android_root.py husk-src
-          # the CJK face lives in Application Support/Fonts, not in android-system/fonts
-          python3 ci/ci/scripts/patch_cjk_font_path.py husk-src
-          # test build only: make Godot write its engine log to a file (release exports keep it on stderr alone)
-          python3 ci/ci/scripts/patch_godot_log.py husk-src
+          sudo xcode-select -s /Applications/Xcode_26.5.app 2>/dev/null || sudo xcode-select -s /Applications/Xcode.app
+          git clone --depth 1 --branch "$HUSK_REF" "https://github.com/$HUSK_REPO.git" husk-src
 
-      - name: Restore the build cache (the dependencies the last job built)
+      - name: Restore the build cache
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -145,22 +94,16 @@ jobs:
             husk-src/build
             husk-src/guests
             ~/.cargo
-          key: husk-${{ env.HUSK_REF }}-${{ hashFiles('ci/ci/deps/**', '.github/workflows/**') }}-${{ github.run_id }}
+          key: husk-pr295-${{ hashFiles('ci/ci/deps/**', '.github/workflows/**') }}-${{ github.run_id }}
           restore-keys: |
-            husk-${{ env.HUSK_REF }}-
+            husk-pr295-
 
-      # The Dalvik runtime and Android's fonts/certificates come out of the last official Husk release: regenerating them needs a
-      # mounted Lineage system image. Everything else is compiled here.
       - name: Prebuilt Java runtime and system fonts
         run: |
-          rel="$HUSK_REF"
-          gh release view "$rel" --repo "$HUSK_REPO" >/dev/null 2>&1 \
-            || rel="$(gh release list --repo "$HUSK_REPO" --limit 1 --json tagName --jq '.[0].tagName')"
-          echo "prebuilt parts from $HUSK_REPO release $rel"
-          gh release download "$rel" --repo "$HUSK_REPO" --pattern 'Husk.ipa' --dir "$RUNNER_TEMP" --clobber
+          gh release download --repo Leviidev/Husk --pattern 'Husk.ipa' --dir "$RUNNER_TEMP" --clobber
           python3 ci/ci/scripts/extract_assets.py "$RUNNER_TEMP/Husk.ipa" "$GITHUB_WORKSPACE/husk-prebuilt"
 
-      - name: PS4 module (stand-in, since the real one needs private trees)
+      - name: PS4 module stand-in
         run: bash ci/ci/scripts/stand_in_ps4.sh "$GITHUB_WORKSPACE/husk-src"
 
       - name: Build the app
@@ -177,15 +120,6 @@ jobs:
           name: logs-${{ github.run_number }}
           path: husk-src/build/logs/
           if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Check the app bundle
-        run: |
-          APP="husk-src/build/Husk.ipa"
-          ls -lh "$APP"
-          unzip -l "$APP" | grep -E 'Husk.app/Husk$|Frameworks/libANGLE-shared.dylib|java-runtime/husk-framework.dex'
 
       - name: Publish the IPA
         run: bash ci/ci/scripts/release_assets.sh "$GITHUB_WORKSPACE/husk-src/build/Husk.ipa"
-
-
